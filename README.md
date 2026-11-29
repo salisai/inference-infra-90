@@ -1352,3 +1352,64 @@ Tensor Core instructions have scaled from small synchronous warp tiles to wide a
 * **Blackwell (`tcgen05`):** Adds **2-SM cooperative** MMA backed by dedicated **Tensor Memory (`TMEM`)**, scaling tiles up to $256 \times 256 \times 16$.
 
 ![Evolution of Tensor Cores](./assets/day16/evolution.png)
+
+
+
+## Day 17: GEMM Optimization, cuBLAS, and Performance Metrics 
+When working with GPUs, especially Tensor Cores, the physical dimensions of your matrices (M, N, K) are very critical. Choosing arbitrary numbers like `M = 1003` causes severe performance penalties even though Tensor Cores are technically "on". 
+
+### Alignment Rules and Vectorized Loads 
+GPU memory controllers(both HBM and SMEM) prefer wide data transfers, typically 128 bits(16 bytes). 
+- **FP16/BF16**: 2 bytes per element. To get a 16-byte transfer, you need to load 8 elements at once. 
+- **INT8**: 1 byte per element. You need to load 16 elements at once. 
+
+If your leading dimensions (stride between rows) are not multiples of 8 or 16, the memory controller cannot issue wide vectorize load instructions(`LDG.E.128`). It must fall back to scaler loads, quadrupling instruction overhead and stalling the memory pipeline before math even begins. 
+
+The best practice is to pad leading dimensions to multiple of 8 or 16. For best speed, 64 or 128 to ensure perfect cache alignment.
+
+![Alignment Problem](./assets/day17/alignment.png)
+
+GPUs fetch memory cleanly in 16-byte chunks, so when a row starts aligned on a 16-byte boundary (like 8 FP16 numbers), one wide load fetches the whole group at once. When a row starts off-boundary, a group crosses a boundary line and splits into slower narrow loads.
+
+
+Here the **leading dimension** is the stride (the number of elements between the start of one row and the start of the next row) in memory. 
+
+Even if your logical matrix has, say, **4095** columns, you allocate extra dummy/unused elements at the end of each row so the stride becomes **4096**. 
+
+![Padding](./assets/day17/padding.png)
+
+
+
+
+### Tile Quantization 
+Tensor Core instructions operate on fixed-size "atoms"(smallest single hardware matrix-multiply-accumate(MMA) instruction that a tensor core executes). 
+
+For example, Volta was `16x16x16`, Ampere/Hopper are `16x8x16`. High performance kernels group these atoms into larger fixed-size **Cooperative Thread Array**(CTA) tiles (eg. 128 x 128 x 32 or 256 x 128 x 32).
+
+If your matrix dimension is not an exact multiple of the CTA tile size, the GPU must still launch full tiles for the edge regions. The threads corresponding to the missing data are masked off but still occupy hardware resources and consume compute cycles. 
+
+**For example**: if your CTA tile size is 128 and you need to compute M = 129: 
+- Wave 1 computes indices **0 - 127**
+- Wave 2 launches to compute only index 128. But it launches a full 128-sized tile. 
+- So M = 129 takes almost the same time as M = 256. (2X the compute, but not 2X work).
+
+**One extra thing:** 
+Think of GEMM as a set of nested boxes: 
+- CTA / Block Tile: a thread block handles a large chunk of the output matrix (for example, 128 x 128 in M x N, steping along K in chunks of 32 or 64)
+
+- Warp Tile (Middle box): Each warp inside that thread block takes a smaller sub-tile. 
+
+- MMA Atom (inner hardware building block): inside the warp, that work is broken down into repeated calls to the fixed-size Tensor Core atom (eg. `16x8x16`)
+
+![Tile Quantization](./assets/day17/tile-quantization.png)
+
+Because GPUs compute in fixed-size CTA tiles made of MMA atoms ($128 \times 128$ here), just one extra row ($M = 129$) forces a second full tile to launch even though 127 of its rows are empty. That makes $M = 129$ take roughly the same tile work as $M = 256$ (two full tiles), so choosing dimensions as multiples of the tile size avoids wasted edge work.
+
+
+### Wave Quantization 
+GPUs execute thread blocks in **waves** across SMs. An A100 has 108 SMs; an H100 has 132 SMs. 
+If your grid launch requires 133 thread blocks on an H100: 
+
+- Wave 1: 132 blocks start. (Near 100% utilization).
+- Wave 2: 1 block starts alone. (Less than 1% utilization for the wave). This is know as the tail effect. You ideally want thread block counts to be exact multiples of the SM count to keep the GPU fully saturated from start to finish. 
+
