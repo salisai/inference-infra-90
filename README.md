@@ -1355,7 +1355,7 @@ Tensor Core instructions have scaled from small synchronous warp tiles to wide a
 
 
 
-## Day 17: GEMM Optimization, cuBLAS, and Performance Metrics 
+## Day 17: GEMM Optimization
 When working with GPUs, especially Tensor Cores, the physical dimensions of your matrices (M, N, K) are very critical. Choosing arbitrary numbers like `M = 1003` causes severe performance penalties even though Tensor Cores are technically "on". 
 
 ### Alignment Rules and Vectorized Loads 
@@ -1412,4 +1412,118 @@ If your grid launch requires 133 thread blocks on an H100:
 
 - Wave 1: 132 blocks start. (Near 100% utilization).
 - Wave 2: 1 block starts alone. (Less than 1% utilization for the wave). This is know as the tail effect. You ideally want thread block counts to be exact multiples of the SM count to keep the GPU fully saturated from start to finish. 
+
+
+
+## Day 18. GEMM Kernel
+
+### Naive Kernel 
+What I will do here is to first code the very naive version of the GEMM kernel and step by step bring some optimizations. 
+
+$$C = \alpha(A \times B) + \beta C$$
+
+
+```cpp
+__global__ void gemm_naive( const float*  A, const float*  B, float* C, int M, int N, int K, float alpha, float beta ){
+    // each thread computes one output element (row, col) of matrix C
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (row < M && col < N) {
+        float sum = 0.0f;
+
+        // Dot product of row `row` of A and col `col` of B
+        for (int k = 0; k < K; ++k) {
+            float a_val = A[row * K + k];
+            float b_val = B[k * N + col];
+            sum += a_val * b_val;
+        }
+
+        // Apply alpha and beta (read old C only if beta != 0.0f)
+        if (beta == 0.0f) {
+            C[row * N + col] = alpha * sum;
+        } else {
+            C[row * N + col] = alpha * sum + beta * C[row * N + col];
+        }
+    }
+}
+```
+
+Here **K** comes from: 
+$$(M \times \mathbf{K}) \times (\mathbf{K} \times N) \to (M \times N)$$
+
+![Naive GeMM](./assets/day18/gemm-naive.png)
+
+
+- 1 thread process 1 cell of output C: row picks the row in A which we computed using (`row * K + k`) and col picks the column in B (`k * N + col`).
+
+- The problem here is that every iteration of the `for ()` loop reads from global memory (HBM), and `B[]` jumps down rows with stride `N` instead of reading contiguous elements, resulting in low arithmetic intensity and poor memory reuse. 
+
+
+
+### Shared Memory Tiled GEMM 
+In the Naive GEMM, every thread read `A` and `B` straight from global memory(HBM) on every `k` iteration. To reuse the data at more places we can keep that in shared memory. We have studied shared memory tiling in the matmul section. 
+
+```cpp
+constexpr int TILE_SIZE = 16; 
+
+__global__ void gemm_tiled(const float* A, const float* B, float* C, int M, int N, int K, float alpha, float beta){
+
+    //shared memory tiles for one K-chunk of A and B per block
+    __shared__ float tile_A[TILE_SIZE][TILE_SIZE];
+    __shared__ float tile_B[TILE_SIZE][TILE_SIZE];
+
+    int tx = threadIdx.x; 
+    int ty = threadIdx.y; 
+    
+    //output coordinates in matrix C 
+    int row = blockIdx.y * TILE_SIZE + ty; 
+    int col = blockIdx.x * TILE_SIZE + tx; 
+
+    float sum = 0.0f; 
+
+    int num_tiles = (K + TILE_SIZE - 1)/TILE_SIZE; 
+
+    for (int t = 0; t < num_tiles; ++T){
+        int a_col = t * TILE_SIZE + tx; 
+        int b_row = t * TILE_SIZE + ty; 
+
+        //load A tile from HBM to SMEM
+        if(row < M && a_col < K){
+            tile_A[ty][tx] = A[row * K + a_col];
+        } else {
+            tile_A[ty][tx] = 0.0f; 
+        }
+
+        //load B tile from HBM to SMEM
+        if(col < N && b_row < K){
+            tile_B[ty][tx] = B[b_row * N + col];
+        } else {
+            tile_B[ty][tx] = 0.0f; 
+        }
+
+        __syncthreads();
+
+        for (int k = 0; k < TILE_SIZE; ++k){
+            sum += tile_A[ty][k] * tile_B[k][tx];
+        }
+
+        __syncthreads();
+
+    }
+
+    //write final result back to HBM
+    if(row < M && col < N){
+        if (beta == 0.0f){
+            C[row * N + col] = alpha * sum;
+        } else {
+            //from the equation
+            C[row * N + col] = alpha * sum + beta * C[row * N + col];
+        }
+    }
+
+}
+```
+
+Right now, each thread only computes 1 scalar output of C, and inside the inner k loop it reads 2 shared-memory values(`tile_A[ty][k]` and `tile_B[k][tx]`) for just 1 FMA (2 SMEM reads per 1 FMA). In the next step we will implement register tiling and thread coarsening to mitigate these issues. 
 
