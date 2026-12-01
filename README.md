@@ -1527,3 +1527,144 @@ __global__ void gemm_tiled(const float* A, const float* B, float* C, int M, int 
 
 Right now, each thread only computes 1 scalar output of C, and inside the inner k loop it reads 2 shared-memory values(`tile_A[ty][k]` and `tile_B[k][tx]`) for just 1 FMA (2 SMEM reads per 1 FMA). In the next step we will implement register tiling and thread coarsening to mitigate these issues. 
 
+
+## Day 19: GEMM Optimization 
+### Register Tiling and Thread Coarsening 
+Register tiling is an optimization in which each CUDA thread computes multiple output elements and keeps their partial results in registers. 
+
+Instead of assigning one output element to a thread, we assign a small output tile to it. For example, instead of computing 1 output per thread, we can compute 4 output elements per thread. 
+
+Our previous kernel uses shared memory tiling, each thread only computes 1 output per thread: 
+
+```cpp
+float sum = 0.0f;
+
+for (int k = 0; k < TILE_SIZE; k++) {
+    sum += tile_A[ty][k] * tile_B[k][tx];
+}
+```
+
+In register tiling, suppose four adjacent columns are computed by 1 thread: `C[row][col]`, `C[row][col + 1]`, `C[row][col + 1]`, `C[row][col +  1]`, insted of one accumulator, we have four and each one lives in a register: 
+
+```cpp
+float sum0 = 0.0f;
+float sum1 = 0.0f;
+float sum2 = 0.0f;
+float sum3 = 0.0f;
+```
+
+![Register Tiling](./assets/day19/thread-work.png)
+In GEMM, register tiling is a way of implementing thread coarsening. 
+The benefits include: 
+- more computation per thread 
+- better reuse of loaded data 
+- fewer threads needed for the same output tile
+- potentially fewer scheduling and indexing overheads 
+- more instruction-level parallelism 
+
+Let's take the same `16x16` tile size, 64 threads per block and one thread for four output elements, so: 
+
+```cpp
+blockDim.x = 4 
+blockDim.y = 16
+```
+![Register Tiling](./assets/day19/grid.png)
+
+```cpp
+constexpr int TILE_SIZE = 16; 
+constexpr int COARSEN = 4; 
+
+__global__ void gemm_register_tiled(
+    const float* A, 
+    const float* B, 
+    float* C, 
+    int M, int N, int K, 
+    float alpha, float beta
+){
+    __shared__ float tile_A[TILE_SIZE][TILE_SIZE]; 
+    __shared__ float tile_B[TILE_SIZE][TILE_SIZE];
+
+    int tx = threadIdx.x; // 0 to 3 
+    int ty = threadIdx.y; // 0 to 15
+
+    //each thread owns four adjacent columns 
+    int row = blockIdx.y * TILE_SIZE + ty; 
+    int col = blockIdx.x * TILE_SIZE + tx * COARSEN; 
+
+    // four register accumulators 
+    float sum0 = 0.0f; 
+    float sum1 = 0.0f; 
+    float sum2 = 0.0f; 
+    float sum3 = 0.0f; 
+
+    int num_tiles = (K + TILE_SIZE - 1) / TILE_SIZE; 
+
+    for (int t = 0; t < num_tiles; ++t){
+        // load A tile: four K elements per thread 
+        #pragma unroll 
+        for (int i = 0; i < COARSEN; ++i){
+            int a_col = t * TTLE_SIZE + tx * COARSEN + i; 
+
+            if(row < M && a_col < K){
+                tile_A[ty][tx * COARSEN + i] = A[row * K + a_col];
+            } else {
+                tile_A[ty][tx * COARSEN + i] = 0.0f; 
+            }
+        }
+
+        //load tile B: four columns per thread 
+        int b_row = t * TILE_SIZE + ty; 
+
+        #pragma unroll 
+        for (int i = 0; i < COARSEN; ++i){
+            int b_col = col + i; 
+
+            if(b_row <  K && b_col < N){
+                tile_B[ty][tx * COARSEN + i] = B[b_row * N + b_col];
+            } else {
+                tile_B[ty][tx * COARSEN + i] = 0.0f; 
+            }
+        }
+
+        __syncthreads(); 
+
+        //compute four output elements 
+        #pragma unroll 
+        for (int k = 0; k < TILE_SIZE; ++k){
+            float a = tile_A[ty][k];
+
+            sum0 += a * tile_B[k][tx * COARSEN + 0];
+            sum0 += a * tile_B[k][tx * COARSEN + 1];
+            sum0 += a * tile_B[k][tx * COARSEN + 2];
+            sum0 += a * tile_B[k][tx * COARSEN + 3];
+        }
+
+        __syncthreads();
+    }
+
+
+    //sotre four output elements 
+    if (row < M){
+        if(col + 0 < N){
+            C[row * N + col + 0] = alpha * sum0 + (beta == 0.0f ? 0.0f : beta * C[row * N + col + 0])
+        }
+
+        if (col + 1 < N) {
+            C[row * N + col + 1] =
+                alpha * sum1 + (beta == 0.0f ? 0.0f : beta * C[row * N + col + 1]);
+        }
+
+        if (col + 2 < N) {
+            C[row * N + col + 2] =
+                alpha * sum2 + (beta == 0.0f ? 0.0f : beta * C[row * N + col + 2]);
+        }
+
+        if (col + 3 < N) {
+            C[row * N + col + 3] =
+                alpha * sum3 + (beta == 0.0f ? 0.0f : beta * C[row * N + col + 3]);
+        }
+
+    }
+}
+```
+
