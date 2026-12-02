@@ -1634,9 +1634,9 @@ __global__ void gemm_register_tiled(
             float a = tile_A[ty][k];
 
             sum0 += a * tile_B[k][tx * COARSEN + 0];
-            sum0 += a * tile_B[k][tx * COARSEN + 1];
-            sum0 += a * tile_B[k][tx * COARSEN + 2];
-            sum0 += a * tile_B[k][tx * COARSEN + 3];
+            sum1 += a * tile_B[k][tx * COARSEN + 1];
+            sum2 += a * tile_B[k][tx * COARSEN + 2];
+            sum3 += a * tile_B[k][tx * COARSEN + 3];
         }
 
         __syncthreads();
@@ -1668,3 +1668,162 @@ __global__ void gemm_register_tiled(
 }
 ```
 
+Suppose we are computing four output elements: 
+`C[r][c]`, `C[r][c + 1]`, `C[r][c + 2], C[r][c + 3]`
+
+For every K position, we need: 
+- `A[r][k]` 
+- and four values from B: `B[k][c]`, `B[k][c + 1]`, `B[k][c + 2]`, `B[k][c + 3]`
+
+The thread loads one A value and reuse it for four multiply-accumulate operations. 
+![Register Tiling](./assets/day19/k-iteration.png)
+
+The computation is: 
+$$\begin{aligned} sum_0 &+= A[r][k] \times B[k][c] \\ sum_1 &+= A[r][k] \times B[k][c+1] \\ sum_2 &+= A[r][k] \times B[k][c+2] \\ sum_3 &+= A[r][k] \times B[k][c+3] \end{aligned}$$
+
+We load A once and use it four times. That is data reuse. 
+
+Registers are fast, but they are a limited hardware resource. Each thread now needs at least four accumulator registers instead of one, plus registers for pointers, indices loaded values, and intermediate computations. 
+
+If you use too many registers: 
+- fewer warps may fit on an SM 
+- occupancy can decrease 
+- register spilling may occur 
+
+## Day 20: Better Thread Mapping 
+In our previous implementation, we used:
+
+```cpp
+dim3 block(4, 16);
+```
+
+Each thread computed four horizontally adjacent output elements. However, this arrangement is not ideal for GPU memory coalescing. CUDA groups consecutive threads into warps, and we want neighbouring threads to access neighbouring memory addresses.
+
+To achieve this, we can change our thread arrangement to:
+
+```cpp
+dim3 block(16, 4);
+```
+
+Now, each thread computes four vertically adjacent output elements instead of four horizontal elements. (16,4) means 16 threads along the X direction, 4 threads along Y direction. 
+
+**Why is this better?**
+
+- Adjacent threads have consecutive `threadIdx.x` values.
+- They access consecutive columns of matrices A and B.
+- This helps neighbouring threads access neighbouring memory addresses.
+- Consequently, we can achieve more coalesced memory accesses.
+
+**Key idea:** Arrange threads so that neighbouring threads access neighbouring memory locations, while each thread reuses data to compute multiple output elements.
+
+![Register Tiling](./assets/day20/better-mapping.png)
+
+```cpp
+constexpr int TILE_SIZE = 16; 
+constexpr int COARSEN = 4; 
+
+__global__ void gemm_register_tiled(
+    const float* A, 
+    const float* B, 
+    float* C, 
+    int M, int N, int K, 
+    float alpha, float beta
+){
+    __shared__ float tile_A[TILE_SIZE][TILE_SIZE]; 
+    __shared__ float tile_B[TILE_SIZE][TILE_SIZE];
+
+    int tx = threadIdx.x; // 0 to 15
+    int ty = threadIdx.y; // 0 to 3
+
+    //each thread owns four adjacent columns 
+    int row = blockIdx.y * TILE_SIZE + ty; 
+    int col = blockIdx.x * TILE_SIZE + tx * COARSEN; 
+
+    int row_base = blockIdx.y * TILE_SIZE + ty * COARSEN; 
+    int col = blockIdx.x * TILE_SIZE + tx; 
+
+    // four register accumulators 
+    float sum0 = 0.0f; 
+    float sum1 = 0.0f; 
+    float sum2 = 0.0f; 
+    float sum3 = 0.0f; 
+
+    int num_tiles = (K + TILE_SIZE - 1) / TILE_SIZE; 
+
+    for (int t = 0; t < num_tiles; ++t){
+        // Load A tile: four rows per thread
+        #pragma unroll
+        for (int i = 0; i < COARSEN; ++i) {
+
+            int a_row = row_base + i;
+            int a_col = t * TILE_SIZE + tx;
+
+            if (a_row < M && a_col < K) {
+                tile_A[ty * COARSEN + i][tx] = A[a_row * K + a_col];
+            } else {
+                tile_A[ty * COARSEN + i][tx] = 0.0f;
+            }
+        }
+
+        // Load B tile: four rows per thread
+        #pragma unroll
+        for (int i = 0; i < COARSEN; ++i) {
+
+            int b_row = t * TILE_SIZE + ty * COARSEN + i;
+
+            if (b_row < K && col < N) {
+                tile_B[ty * COARSEN + i][tx] =
+                    B[b_row * N + col];
+            } else {
+                tile_B[ty * COARSEN + i][tx] = 0.0f;
+            }
+        }
+
+        __syncthreads(); 
+
+        // Compute four output elements
+        #pragma unroll
+        for (int k = 0; k < TILE_SIZE; ++k) {
+
+            float b = tile_B[k][tx];
+
+            sum0 += tile_A[ty * COARSEN + 0][k] * b;
+            sum1 += tile_A[ty * COARSEN + 1][k] * b;
+            sum2 += tile_A[ty * COARSEN + 2][k] * b;
+            sum3 += tile_A[ty * COARSEN + 3][k] * b;
+        }
+
+        __syncthreads();
+    }
+
+
+    //sotre four output elements 
+    // Store four output elements
+    if (col < N) {
+
+        if (row_base + 0 < M) {
+            C[(row_base + 0) * N + col] =
+                alpha * sum0 +
+                (beta == 0.0f ? 0.0f : beta * C[(row_base + 0) * N + col]);
+        }
+
+        if (row_base + 1 < M) {
+            C[(row_base + 1) * N + col] =
+                alpha * sum1 +
+                (beta == 0.0f ? 0.0f : beta * C[(row_base + 1) * N + col]);
+        }
+
+        if (row_base + 2 < M) {
+            C[(row_base + 2) * N + col] =
+                alpha * sum2 +
+                (beta == 0.0f ? 0.0f : beta * C[(row_base + 2) * N + col]);
+        }
+
+        if (row_base + 3 < M) {
+            C[(row_base + 3) * N + col] =
+                alpha * sum3 +
+                (beta == 0.0f ? 0.0f : beta * C[(row_base + 3) * N + col]);
+        }
+    }
+}
+```
