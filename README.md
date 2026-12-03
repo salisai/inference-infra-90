@@ -1785,7 +1785,7 @@ __global__ void gemm_register_tiled(
         #pragma unroll
         for (int k = 0; k < TILE_SIZE; ++k) {
 
-            float b = tile_B[k][tx];
+            float b = tile_B[k][tx];//reuse
 
             sum0 += tile_A[ty * COARSEN + 0][k] * b;
             sum1 += tile_A[ty * COARSEN + 1][k] * b;
@@ -1797,7 +1797,6 @@ __global__ void gemm_register_tiled(
     }
 
 
-    //sotre four output elements 
     // Store four output elements
     if (col < N) {
 
@@ -1827,3 +1826,78 @@ __global__ void gemm_register_tiled(
     }
 }
 ```
+
+
+
+## Day 21: GEMM Optimizations 
+### Vectorized Memory Loads 
+If you at the line code, below(it is from our previous kernel): 
+```cpp
+tile_A[ty][tx] = A[row * K + a_col];
+```
+It loads one `float` from global memory. A `float` occupies 4 bytes(fp32). Then imagine a thread needs to load four consecutive elements(four scalar loads): 
+```cpp
+float a0 = A[index + 0];
+float a1 = A[index + 1];
+float a2 = A[index + 2];
+float a3 = A[index + 3];
+```
+
+![Vectorized Load](./assets/day21/float4.png)
+
+So, why not instead of expressing four separate loads, we can use a vector type: 
+```cpp
+float4 values = *reinterpret_cast<const float4*>(&A[index]);
+```
+
+Now you can access and use: 
+```cpp
+values.x;
+values.y;
+values.z;
+values.w;
+```
+
+This expresses a vector load to the compiler. When alignment and other requirements are satisfied, the compiler can generate a 128-bit global load instruction, commonly represented in NVIDIA machine code as **LDG.128** 
+
+CUDA provides built-in vector type. 
+
+| Type | Size | Elements |
+| --- | --- | --- |
+| `float` | 4 bytes | 1 |
+| `float2` | 8 bytes | 2 |
+| `float4` | 16 bytes | 4 |
+
+Don't confuse vectorized load with memory coalescing. In coalescing multiple threads access neigbhoring addresses, allowing their accesss to be serviced efficiently by memory transactions. In **vectorized loading**, one thread requests multiple adjacent values in a sinlge vector memory instruction. A good kernel tries to utilized the benefit of both. 
+
+### An important requirement 
+But there is something that you must understand before implementing `float4`. A **128-bit** load is 16 bytes. Therefore the address should be aligned to a 16-byte boundary. For FP32:
+$$16 \text{ bytes} = 4 \times 4 \text{ bytes}$$
+
+So the starting address should correspond to an element index divisible by four, assuming the base pointer is suitably aligned. 
+
+![Vectorized Load](./assets/day21/alignment.png)
+
+### Apply this to GEMM Kernel 
+To use `float4`, we need four contiguous elements in global memory per thread. If you go back to day 19, we have used `(4,16)` thread mapping, which gives each thread four adjacent K elements of A and four adjacent columns of B. 
+
+For example: 
+```cpp
+int a_col = t * TILE_SIZE + tx * 4; 
+
+float4 a = *reinterpret_cast<const float4*>(
+    &A[row * K + a_col]
+);
+```
+
+```cpp
+int b_col = tx * 4; 
+
+float4 b = *reinterpret_cast<const float4*>(
+    &B[b_row * N + b_col]
+);
+```
+
+We can then place their components into shared memory. If you notice, then `(4,16)` is convenient for these vectorized loads, as compared to `(16,4)`. This means thread mapping and vectorization must be designed together. 
+
+
