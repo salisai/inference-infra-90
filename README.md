@@ -1962,3 +1962,143 @@ Since $33 \equiv 1 \pmod{32}$, this simplifies to:$$\text{Bank}(r, 0) = r \bmod 
 Each consecutive row now starts one bank further along, spreading column 0 across all 32 banks:
 
 ![Shared Memory Layout](./assets/day22/stride33.png)
+
+### Another Solution: Swizzling 
+Modern GPUs use more sophisticated layout. One other these techniques is swizzling. It changes how logical matric coordinates map to physical shared-memory addresses. 
+
+For example, instead of storing elements using the normal row-major mapping, we can transform the mapping using a coordinate-dependent operation.
+
+
+
+### Doubling Buffering 
+--- 
+If we look at the previous code loop, then it do like this: 
+![Shared Memory Layout](./assets/day22/buffering.png)
+
+Here the problem is that while you are computing tile 0, you aren't yet loading file 1. 
+
+
+
+## Day 23: Tensor Cores and GEMM 
+Instead of asking scalar CUDA cores to run thousands of individual multipy-add (**FMA**) instructions one element at a time, Tensor Cores execute **matrix multiply-accumulate(MMA)** operations on tiles in dedicated hardware: 
+
+$$D = A \times B + C$$
+
+They pack a whole block of multiply-adds into specialized matrix hardware. Even a single `16 x 16 x 16` matrix step represents `4096` multiply-accumulate terms conceptually, letting a warp work on a tile rather than a single scalar output. (in the image just a random matrix size is used for understanding)
+
+![Shared Memory Layout](./assets/day23/mma.png)
+
+Tensor Core programming uses the warp as a cooperative group. Instead of assigning one thread to one output element, the warp collectively manages matrix fragments, a logical representation of a matrix tile distributed across the threads of a warp. 
+
+- `wmma::matrix_a`: holds tile of A 
+- `wmma::matrix_b`: holds tile of B 
+- `wmma::accumulator`: running output tile
+
+For example, to declare a fragment representing a 16 x 16 matrix tile: 
+```cpp
+wmma::fragment<
+    wmma::matrix_a, 
+    16, 16, 16, 
+    half, 
+    wmma::row_major
+> a_frag;
+```
+
+Same for B: 
+```cpp
+wmma::fragment<
+    wmma::matrix_b, 
+    16, 16, 16, 
+    half, 
+    wmma::row_major
+> a_frag; 
+```
+
+And the output accumulator: 
+```cpp
+wmma::fragment<
+    wmma::accumulator, 
+    16, 16, 16, 
+    float
+> acc_frag; 
+```
+
+
+We are using mixed precision here: 
+
+$\underbrace{\text{FP16} \times \text{FP16}}_{\text{Tensor Core}}$  =  $\underbrace{\text{FP32 accumulation}}_{\text{more accurate summation}}$
+
+WMMA is a CUDA programmaing interface that lets us use Tensor Core operations without writing low-level assembly ourselves. 
+
+```cpp
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <mma.h>
+
+using namespace nvcuda; 
+
+__global__ void gemm_tensor_core(
+    const half* A, 
+    const half* B, 
+    float * C, 
+    int M, int N, int K
+) {
+    // one warp computes one 16 x 16 output tile 
+    int row = blockIdx.y * 16; 
+    int col = blockIdx.x * 16; 
+
+    // declare matrix fragments
+    wmma::fragment<
+        wmma::matrix_a, 16, 16, 16,
+        half, wmma::row_major
+    > a_frag;
+
+    wmma::fragment<
+        wmma::matrix_b, 16, 16, 16,
+        half, wmma::row_major
+    > b_frag;
+
+    wmma::fragment<
+        wmma::accumulator, 16, 16, 16,
+        float
+    > acc_frag;
+
+    // initialize accumulator 
+    wmma::fill_fragment(acc_frag, 0.0f);
+
+    // iterate over k dimension 
+    for (int k = 0; k < K; k += 16){
+        //load A and B tiles 
+        wmma::load_matrix_sync(
+            a_frag, 
+            A + row * K + k, 
+            K
+        );
+
+        wmma::load_matrix_sync(
+            b_frag, 
+            B + k * N + col, 
+            N
+        );
+
+        // tensor core matrix multiplication 
+        wmma::mma_sync(
+            acc_frag, 
+            a_frag, 
+            b_frag, 
+            acc_frag
+        );
+
+    }
+
+    // store final fp32 values 
+    wmma::store_matrix_sync(
+        C + row * N + col, 
+        acc_frag, 
+        N, 
+        wmma::mem_row_major
+    );
+
+}
+```
+
